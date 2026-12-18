@@ -6,7 +6,9 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {RoleRegistryClient} from "./roleRegistry/RoleRegistryClient.sol";
+import {Context} from "@openzeppelin/contracts/utils/Context.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IRoleRegistry} from "./roleRegistry/IRoleRegistry.sol";
 import {IPolicyRegistry} from "./policyRegistry/IPolicyRegistry.sol";
 
 /// @dev CommodityToken v2's EOA/ERC-1271 ERC-3009 extension and role-protected burn API.
@@ -25,26 +27,29 @@ interface IRedeemEscrowToken is IERC20 {
 
     function burn(uint256 amount) external;
 
+    function roleRegistry() external view returns (IRoleRegistry);
     function policyRegistry() external view returns (IPolicyRegistry);
     function policyId(bytes32 scope) external view returns (uint64);
     function hasRole(bytes32 role, address account) external view returns (bool);
 }
 
 /// @title Customer-confirmed physical redemption escrow for a fixed KGLD token.
-/// @notice Deposited and unswept force-terminated orders can be refunded if token transfer succeeds.
+/// @notice Deposited and unswept force-terminated orders require full backing and an exact transfer for refunds.
 /// Confirmation requires a Locked order and the owner's valid EIP-712 signature,
 /// and burns the entire order amount.
-/// Only a redeem manager other than the owner may confirm, after the off-chain KYT workflow.
-/// Confirmation requires owner authorization for sender/receiver/executor and exclusion from forced-source.
+/// Only a redeem manager other than the owner may confirm. The manager performs KYT off-chain.
+/// Refunds and confirmation require owner authorization for sender/receiver/executor and exclusion from forced-source.
 /// @dev Constructor-based and non-upgradeable. A manager may force-terminate sanctioned owners' Locked orders;
 /// Force-terminated funds remain allocated until cancellation or risk-manager attestation of an external sweep.
 /// The token must grant this escrow BURNER_ROLE and the applicable transfer policies.
 /// Locks have no expiration. Only signature validity windows expire. No delivery verification.
 /// Token-level administrators and the external role registry retain their existing powers.
-contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
+contract RedeemEscrow is Context, EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
+    bytes32 public constant DEFAULT_ADMIN_ROLE = bytes32(0);
     bytes32 public constant REDEEM_MANAGER_ROLE = keccak256("REDEEM_MANAGER_ROLE");
+    bytes32 public constant ESCROW_RISK_MANAGER_ROLE = keccak256("ESCROW_RISK_MANAGER_ROLE");
     /// @notice Checked on the token; escrow-local membership does not authorize sweep accounting.
     bytes32 public constant TOKEN_RISK_MANAGER_ROLE = keccak256("TOKEN_RISK_MANAGER_ROLE");
     bytes32 public constant TRANSFER_SENDER_POLICY = keccak256("TRANSFER_SENDER_POLICY");
@@ -85,6 +90,19 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
     /// @notice Amount in Locked orders until they are settled, terminated or unlocked.
     /// @dev Terminated outstanding = totalEscrowed - totalDeposited - totalLocked.
     uint256 public totalLocked;
+
+    uint256 public dailyLimit;
+    /// @notice UTC day number of the last successful lock. dailyUsed applies to this day.
+    uint256 public lastOrderLimitKey;
+    uint256 public dailyUsed;
+
+    event DailyLimitUpdated(uint256 previousLimit, uint256 newLimit);
+    error DailyLimitExceeded(uint256 requested, uint256 remaining);
+
+    function setDailyLimit(uint256 newLimit) external onlyRole(ESCROW_RISK_MANAGER_ROLE) {
+        emit DailyLimitUpdated(dailyLimit, newLimit);
+        dailyLimit = newLimit;
+    }
 
     error InvalidToken(address token);
     error InvalidQuoteId();
@@ -128,12 +146,34 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
         uint256 lockNonce
     );
     event RedeemOrderSwept(bytes32 indexed quoteId, address indexed owner, address indexed caller, uint256 amount);
-    constructor(address roleRegistry_, address token_)
-        RoleRegistryClient(roleRegistry_)
+    error InvalidRoleRegistry(address registry);
+    error AccessControlUnauthorizedAccount(address account, bytes32 neededRole);
+
+    // The proxy may still run V1 at deployment. Resolve roles only once V2 is active.
+    constructor(address token_)
         EIP712("KGLD Redeem Escrow", "1")
     {
         if (token_.code.length == 0) revert InvalidToken(token_);
         token = IRedeemEscrowToken(token_);
+    }
+
+    modifier onlyRole(bytes32 role) {
+        _checkRole(role, _msgSender());
+        _;
+    }
+
+    /// @notice Follow the token's current registry, including after a registry migration.
+    function roleRegistry() public view returns (IRoleRegistry registry) {
+        registry = token.roleRegistry();
+        if (address(registry).code.length == 0) revert InvalidRoleRegistry(address(registry));
+    }
+
+    function hasRole(bytes32 role, address account) public view returns (bool) {
+        return roleRegistry().hasRoleFor(address(this), role, account);
+    }
+
+    function _checkRole(bytes32 role, address account) private view {
+        if (!hasRole(role, account)) revert AccessControlUnauthorizedAccount(account, role);
     }
 
     /// @notice Non-sequential ERC-3009 nonce binding the deposit purpose, chain, escrow and quoteId.
@@ -189,6 +229,12 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
     function lockOrder(bytes32 quoteId) external nonReentrant onlyRole(REDEEM_MANAGER_ROLE) {
         RedeemOrder storage order = orders[quoteId];
         _requireStatus(quoteId, order, OrderStatus.Deposited);
+        uint256 today = block.timestamp / 1 days;
+        uint256 used = today == lastOrderLimitKey ? dailyUsed : 0;
+        uint256 remaining = dailyLimit > used ? dailyLimit - used : 0;
+        if (order.amount > remaining) revert DailyLimitExceeded(order.amount, remaining);
+        lastOrderLimitKey = today;
+        dailyUsed = used + order.amount;
         order.lockNonce += 1;
         order.status = OrderStatus.Locked;
         totalDeposited -= order.amount;
@@ -265,8 +311,8 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
     }
 
     /// @notice The owner or a manager can refund Deposited or unswept ForcedTerminated orders in full.
-    /// @dev Locked orders must first be unlocked or force-terminated. Token transfer enforces refund eligibility;
-    /// no separate owner policy check or partial-deduction policy is implemented here.
+    /// @dev Locked orders must first be unlocked or force-terminated. Both callers must satisfy
+    /// the same policy checks on the stored owner as confirmation.
     /// The recipient is always the stored owner. A failed refund rolls back status and totals.
     function cancelRedeemOrder(bytes32 quoteId) external nonReentrant {
         RedeemOrder storage order = orders[quoteId];
@@ -275,6 +321,7 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
         if (order.swept) revert OrderAlreadySwept(quoteId);
         if (_msgSender() != order.owner) _checkRole(REDEEM_MANAGER_ROLE, _msgSender());
 
+        _checkOwnerPolicies(order.owner);
         uint256 balanceBefore = _backedBalance();
         uint256 ownerBalanceBefore = token.balanceOf(order.owner);
         order.status = OrderStatus.Canceled;
@@ -291,8 +338,7 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
     /// @notice A redeem manager other than the owner relays the owner's EIP-712 confirmation.
     /// @dev Supports EOA and ERC-1271 owners. The digest binds the current lock nonce, order,
     /// amount, owner, deadline, chain and escrow address. Terminal states prevent replay.
-    /// KYT is performed off-chain by the manager. All four owner sanctions policies are checked
-    /// separately from the escrow's burn policies. Any denial reverts without termination.
+    /// A failed owner policy check leaves the order Locked.
     function confirmRedeemOrderWithSignature(
         bytes32 quoteId,
         uint256 deadline,
@@ -302,14 +348,22 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
         _requireStatus(quoteId, order, OrderStatus.Locked);
         if (_msgSender() == order.owner) revert OwnerCannotConfirm(order.owner);
         if (block.timestamp > deadline) revert ConfirmationExpired(deadline);
-        if (!SignatureChecker.isValidSignatureNow(order.owner, _confirmationDigest(quoteId, order, deadline), signature)) {
+        if (!_isValidSignature(order.owner, _confirmationDigest(quoteId, order, deadline), signature)) {
             revert InvalidConfirmationSignature();
         }
-        _checkConfirmationOwnerPolicies(order.owner);
+        _checkOwnerPolicies(order.owner);
         _confirmRedeemOrder(quoteId, order);
     }
 
-    function _checkConfirmationOwnerPolicies(address owner) private view {
+    // Delegated EOAs can still sign with their key even without ERC-1271 support.
+    function _isValidSignature(address signer, bytes32 digest, bytes calldata signature) private view returns (bool) {
+        if (signer == address(0)) return false;
+        (address recovered, ECDSA.RecoverError err, ) = ECDSA.tryRecover(digest, signature);
+        if (err == ECDSA.RecoverError.NoError && recovered == signer) return true;
+        return SignatureChecker.isValidERC1271SignatureNow(signer, digest, signature);
+    }
+
+    function _checkOwnerPolicies(address owner) private view {
         IPolicyRegistry registry = token.policyRegistry();
         if (address(registry).code.length == 0) revert InvalidPolicyRegistry(address(registry));
         bytes32[4] memory scopes = [
@@ -318,7 +372,7 @@ contract RedeemEscrow is RoleRegistryClient, EIP712, ReentrancyGuard {
         ];
         for (uint256 i = 0; i < scopes.length; ++i) {
             uint64 id = token.policyId(scopes[i]);
-            // Unknown policies must never permit confirmation, including unknown allowlists
+            // Unknown policies must never permit refunds or confirmation, including unknown allowlists
             // that would deny forced-source authorization by default.
             if (!registry.policyExists(id)) revert PolicyAccessDenied(address(registry), id, owner);
             bool forcedSource = scopes[i] == FORCED_TRANSFER_SOURCE_POLICY;
